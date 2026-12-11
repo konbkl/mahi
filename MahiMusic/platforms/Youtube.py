@@ -78,8 +78,8 @@ def _base_ydl_opts(player_clients: list[str] | None = None) -> dict:
     return opts
 
 
-# ----------------- NO-API DOWNLOADERS (yt-dlp) -----------------
-def _ytdlp_sync_download(video_id: str, download_type: str) -> str | None:
+# ----------------- NO-API DOWNLOADERS (yt-dlp + TG Channel Cache) -----------------
+def _ytdlp_sync_download(video_id: str, download_type: str) -> tuple[str | None, str | None]:
     os.makedirs(DOWNLOAD_DIR, exist_ok=True)
     tag = "a" if download_type == "audio" else "v"
     base = os.path.join(DOWNLOAD_DIR, f"yt_{tag}_{video_id}")
@@ -87,7 +87,7 @@ def _ytdlp_sync_download(video_id: str, download_type: str) -> str | None:
     for ext in ("mp3", "m4a", "opus", "webm", "mp4", "mkv"):
         p = f"{base}.{ext}"
         if os.path.exists(p) and os.path.getsize(p) > 50000:
-            return p
+            return p, None
 
     fmt = (
         "bestaudio[acodec=opus]/bestaudio[ext=m4a]/bestaudio/best"
@@ -108,18 +108,30 @@ def _ytdlp_sync_download(video_id: str, download_type: str) -> str | None:
             with yt_dlp.YoutubeDL(opts) as ydl:
                 info = ydl.extract_info(target_url, download=True)
                 path = ydl.prepare_filename(info)
+                real_title = (info or {}).get("title")
             if path and os.path.exists(path) and os.path.getsize(path) > 50000:
-                return path
+                return path, real_title
         except Exception as e:
             LOGGER.warning(f"yt-dlp attempt ({clients or 'default'}) failed for {video_id}: {e}")
-    return None
+    return None, None
 
 
 async def ytdlp_download(video_id: str, download_type: str, title: str = None) -> str | None:
+    from MahiMusic.utils.tg_cache import get_cached_file, save_to_cache_bg
+
     try:
-        path = await _async_run(_ytdlp_sync_download, video_id, download_type)
+        cached = await get_cached_file(video_id, download_type)
+        if cached:
+            return cached
+    except Exception as e:
+        LOGGER.warning(f"Cache lookup skipped for {video_id}: {e}")
+
+    try:
+        path, real_title = await _async_run(_ytdlp_sync_download, video_id, download_type)
         if path:
-            LOGGER.info(f"SUCCESS: Downloaded '{title or video_id}' via yt-dlp!")
+            song_title = title or real_title or video_id
+            LOGGER.info(f"SUCCESS: Downloaded '{song_title}' via yt-dlp!")
+            save_to_cache_bg(video_id, download_type, path, song_title)
         return path
     except Exception as e:
         LOGGER.warning(f"yt-dlp Download Error for '{title or video_id}': {e}")
