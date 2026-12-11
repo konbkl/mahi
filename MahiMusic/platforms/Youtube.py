@@ -7,6 +7,7 @@ import re
 from pathlib import Path
 from typing import Union
 
+import aiohttp
 import yt_dlp
 from ftmgram.enums import MessageEntityType
 from ftmgram.types import Message
@@ -19,6 +20,12 @@ except ImportError:
 # ----------------- CONFIGURATION -----------------
 DOWNLOAD_DIR = "downloads"
 LOGGER = logging.getLogger("MahiMusic")
+
+_YT_API_KEY = "AIzaSyAO_FJ2SlqU8Q4STEHLGCilw_Y9_11qcW8"
+_YT_SEARCH_URL = f"https://www.youtube.com/youtubei/v1/search?key={_YT_API_KEY}"
+_YT_NEXT_URL = f"https://www.youtube.com/youtubei/v1/next?key={_YT_API_KEY}"
+_YT_CONTEXT = {"client": {"clientName": "WEB", "clientVersion": "2.20240229.01.00", "hl": "en"}}
+_YT_ID_RE = re.compile(r"^[A-Za-z0-9_-]{11}$")
 
 
 def time_to_seconds(time_str) -> int:
@@ -39,6 +46,8 @@ def get_safe_filename(title: str, default_id: str) -> str:
 def extract_video_id(link: str) -> str:
     if not link:
         return ""
+    if _YT_ID_RE.match(link.strip()):
+        return link.strip()
     m = re.search(r"(?:v=|youtu\.be/|/shorts/|/live/|/embed/)([A-Za-z0-9_-]{11})", link)
     if m:
         return m.group(1)
@@ -65,20 +74,25 @@ def _find_cookie_file() -> str | None:
     return None
 
 
-def _base_ydl_opts(player_clients: list[str] | None = None, use_cookies: bool = False) -> dict:
+def _base_ydl_opts(
+    player_clients: list[str] | None = None,
+    use_cookies: bool = False,
+    force_ipv4: bool = True,
+) -> dict:
     opts = {
         "quiet": True,
         "no_warnings": True,
         "noplaylist": True,
         "geo_bypass": True,
         "nocheckcertificate": True,
-        "source_address": "0.0.0.0",
         "socket_timeout": 15,
         "retries": 5,
         "fragment_retries": 5,
         "concurrent_fragment_downloads": 4,
         "js_runtimes": {"deno": {}, "node": {}},
     }
+    if force_ipv4:
+        opts["source_address"] = "0.0.0.0"
     if use_cookies:
         cf = _find_cookie_file()
         if cf:
@@ -97,6 +111,119 @@ def _find_downloaded_file(base: str, prepared_path: str | None = None) -> str | 
         if os.path.isfile(p) and os.path.getsize(p) > 30000:
             return p
     return None
+
+
+# ----------------- FAST INNERTUBE SEARCH (NO LIBRARY / NO COOKIES) -----------------
+def _walk_video_renderers(node, out: list):
+    if isinstance(node, dict):
+        if "videoRenderer" in node:
+            out.append(node["videoRenderer"])
+            return
+        for v in node.values():
+            _walk_video_renderers(v, out)
+    elif isinstance(node, list):
+        for item in node:
+            _walk_video_renderers(item, out)
+
+
+async def _innertube_search(query: str, limit: int = 10) -> list[dict]:
+    payload = {"context": _YT_CONTEXT, "query": query}
+    timeout = aiohttp.ClientTimeout(total=10)
+    async with aiohttp.ClientSession(timeout=timeout) as session:
+        async with session.post(_YT_SEARCH_URL, json=payload) as resp:
+            if resp.status != 200:
+                return []
+            data = await resp.json(content_type=None)
+
+    renderers = []
+    _walk_video_renderers(data, renderers)
+    results = []
+    for r in renderers:
+        vid = r.get("videoId")
+        if not vid:
+            continue
+        title_runs = (r.get("title") or {}).get("runs") or []
+        title = title_runs[0].get("text") if title_runs else (r.get("title") or {}).get("simpleText")
+        if not title:
+            continue
+        dur = (r.get("lengthText") or {}).get("simpleText") or "0:00"
+        thumbs = ((r.get("thumbnail") or {}).get("thumbnails")) or []
+        thumb = thumbs[-1].get("url", "").split("?")[0] if thumbs else f"https://i.ytimg.com/vi/{vid}/hqdefault.jpg"
+        results.append({
+            "title": title,
+            "link": f"https://www.youtube.com/watch?v={vid}",
+            "vidid": vid,
+            "duration_min": dur,
+            "thumb": thumb,
+        })
+        if len(results) >= limit:
+            break
+    return results
+
+
+async def _search_tracks(query: str, limit: int = 1) -> list[dict]:
+    # If a YouTube URL or raw video ID was passed, normalize query to video ID or URL
+    vid = extract_video_id(query) if ("youtube.com" in query or "youtu.be" in query or _YT_ID_RE.match(query.strip())) else None
+    search_q = f"https://www.youtube.com/watch?v={vid}" if vid else query
+
+    # 1) Direct InnerTube Search (~0.3s, works even if py_yt / httpx is broken)
+    try:
+        res = await _innertube_search(vid or query, limit=limit)
+        if res:
+            if vid:
+                exact = [x for x in res if x["vidid"] == vid]
+                if exact:
+                    return exact[:limit]
+            return res[:limit]
+    except Exception as e:
+        LOGGER.warning(f"InnerTube search error: {e}")
+
+    # 2) py_yt / youtube-search-python
+    try:
+        response = await VideosSearch(search_q, limit=limit).next()
+        raw = (response or {}).get("result") or []
+        out = []
+        for r in raw:
+            out.append({
+                "title": r["title"],
+                "link": r["link"],
+                "vidid": r["id"],
+                "duration_min": r.get("duration") or "0:00",
+                "thumb": r["thumbnails"][0]["url"].split("?")[0] if r.get("thumbnails") else f"https://i.ytimg.com/vi/{r['id']}/hqdefault.jpg",
+            })
+        if out:
+            return out
+    except Exception:
+        pass
+
+    # 3) yt-dlp flat search fallback (no player_client override on search)
+    try:
+        ydl_opts = {**_base_ydl_opts(force_ipv4=False), "extract_flat": True}
+        ydl = yt_dlp.YoutubeDL(ydl_opts)
+        target = search_q if ("youtube.com" in search_q or "youtu.be" in search_q) else f"ytsearch{limit}:{search_q}"
+        r = await _async_run(ydl.extract_info, target, download=False)
+        entries = (r.get("entries") or []) if r and "entries" in r else ([r] if r else [])
+        out = []
+        for entry in entries:
+            if not entry or not entry.get("id"):
+                continue
+            vidid = entry["id"]
+            dur_sec = int(entry.get("duration") or 0)
+            m, s = divmod(dur_sec, 60)
+            h, m = divmod(m, 60)
+            out.append({
+                "title": entry.get("title") or vidid,
+                "link": f"https://www.youtube.com/watch?v={vidid}",
+                "vidid": vidid,
+                "duration_min": f"{h}:{m:02d}:{s:02d}" if h else f"{m}:{s:02d}",
+                "thumb": f"https://img.youtube.com/vi/{vidid}/hqdefault.jpg",
+            })
+        if out:
+            return out
+    except Exception as e:
+        LOGGER.error(f"yt-dlp search fallback failed: {e}")
+
+    return []
 
 
 # ----------------- NO-API DOWNLOADERS (yt-dlp + TG Channel Cache) -----------------
@@ -119,20 +246,21 @@ def _ytdlp_sync_download(video_id: str, download_type: str) -> tuple[str | None,
     target_url = f"https://www.youtube.com/watch?v={video_id}"
 
     has_cookie = bool(_find_cookie_file())
-    strategies: list[tuple[list[str] | None, bool]] = []
+    strategies: list[tuple[list[str] | None, bool, bool]] = []
     if has_cookie:
-        strategies.append((["web", "mweb"], True))
-        strategies.append((None, True))
+        strategies.append((["web", "mweb"], True, True))
+        strategies.append((None, True, True))
     strategies.extend([
-        (["android_vr", "tv_embedded"], False),
-        (["android", "ios"], False),
-        (["mweb", "web_safari"], False),
-        (None, False),
+        (["android_vr", "tv_embedded"], False, True),
+        (["android", "ios"], False, True),
+        (["mweb", "web_safari"], False, True),
+        (None, False, True),
+        (None, False, False),
     ])
 
-    for clients, use_cookies in strategies:
+    for clients, use_cookies, force_ipv4 in strategies:
         opts = {
-            **_base_ydl_opts(clients, use_cookies=use_cookies),
+            **_base_ydl_opts(clients, use_cookies=use_cookies, force_ipv4=force_ipv4),
             "format": fmt,
             "outtmpl": base + ".%(ext)s",
         }
@@ -148,7 +276,7 @@ def _ytdlp_sync_download(video_id: str, download_type: str) -> tuple[str | None,
                 return path, real_title
         except Exception as e:
             LOGGER.warning(
-                f"yt-dlp attempt (clients={clients or 'default'}, cookies={use_cookies}) failed for {video_id}: {e}"
+                f"yt-dlp attempt (clients={clients or 'default'}, cookies={use_cookies}, ipv4={force_ipv4}) failed for {video_id}: {e}"
             )
     return None, None
 
@@ -224,61 +352,27 @@ class YouTubeAPI:
         if "&" in link:
             link = link.split("&")[0]
 
-        try:
-            results = VideosSearch(link, limit=1)
-            response = await results.next()
-            if response and response.get("result"):
-                result = response["result"][0]
-                title = result["title"]
-                duration_min = result["duration"]
-                thumbnail = result["thumbnails"][0]["url"].split("?")[0]
-                vidid = result["id"]
-                duration_sec = time_to_seconds(duration_min)
-                return title, duration_min, duration_sec, thumbnail, vidid
-        except Exception:
-            pass
-
-        try:
-            ydl_opts = {**_base_ydl_opts(["android_vr", "web"]), "extract_flat": True}
-            ydl = yt_dlp.YoutubeDL(ydl_opts)
-            search_query = link if ("youtube.com" in link or "youtu.be" in link) else f"ytsearch1:{link}"
-            r = await _async_run(ydl.extract_info, search_query, download=False)
-            entry = (r.get("entries") or [None])[0] if r and "entries" in r else r
-            if entry and entry.get("id"):
-                title = entry.get("title")
-                vidid = entry.get("id")
-                dur_sec = int(entry.get("duration") or 0)
-                m, s = divmod(dur_sec, 60)
-                h, m = divmod(m, 60)
-                duration_min = f"{h}:{m:02d}:{s:02d}" if h else f"{m}:{s:02d}"
-                thumbnail = f"https://img.youtube.com/vi/{vidid}/hqdefault.jpg"
-                return title, duration_min, dur_sec, thumbnail, vidid
-        except Exception as e:
-            LOGGER.error(f"yt-dlp search fallback failed in details: {e}")
+        tracks = await _search_tracks(link, limit=1)
+        if tracks:
+            t = tracks[0]
+            return t["title"], t["duration_min"], time_to_seconds(t["duration_min"]), t["thumb"], t["vidid"]
         return None, None, None, None, None
+
     async def title(self, link: str, videoid: Union[bool, str] = None):
         if videoid:
             link = self.base + link
         if "&" in link:
             link = link.split("&")[0]
-        try:
-            results = VideosSearch(link, limit=1)
-            for result in (await results.next())["result"]:
-                return result["title"]
-        except Exception:
-            return "Unknown Title"
+        tracks = await _search_tracks(link, limit=1)
+        return tracks[0]["title"] if tracks else "Unknown Title"
 
     async def duration(self, link: str, videoid: Union[bool, str] = None):
         if videoid:
             link = self.base + link
         if "&" in link:
             link = link.split("&")[0]
-        try:
-            results = VideosSearch(link, limit=1)
-            for result in (await results.next())["result"]:
-                return result["duration"]
-        except Exception:
-            return "0:00"
+        tracks = await _search_tracks(link, limit=1)
+        return tracks[0]["duration_min"] if tracks else "0:00"
 
     async def thumbnail(self, link: str, videoid: Union[bool, str] = None):
         vid_id_str = link if videoid else extract_video_id(link)
@@ -286,14 +380,12 @@ class YouTubeAPI:
             link = self.base + link
         if "&" in link:
             link = link.split("&")[0]
-        try:
-            results = VideosSearch(link, limit=1)
-            for result in (await results.next())["result"]:
-                return result["thumbnails"][0]["url"].split("?")[0]
-        except Exception:
-            if vid_id_str and len(vid_id_str) > 5:
-                return f"https://img.youtube.com/vi/{vid_id_str}/hqdefault.jpg"
-            return "https://telegra.ph/file/2e3d368e77c449c287430.jpg"
+        tracks = await _search_tracks(link, limit=1)
+        if tracks:
+            return tracks[0]["thumb"]
+        if vid_id_str and len(vid_id_str) > 5:
+            return f"https://img.youtube.com/vi/{vid_id_str}/hqdefault.jpg"
+        return "https://telegra.ph/file/2e3d368e77c449c287430.jpg"
 
     async def video(self, link: str, videoid: Union[bool, str] = None):
         if videoid:
@@ -323,7 +415,7 @@ class YouTubeAPI:
             pass
 
         try:
-            opts = {**_base_ydl_opts(), "noplaylist": False, "extract_flat": True, "playlistend": limit}
+            opts = {**_base_ydl_opts(force_ipv4=False), "noplaylist": False, "extract_flat": True, "playlistend": limit}
             r = await _async_run(yt_dlp.YoutubeDL(opts).extract_info, link, download=False)
             return [e["id"] for e in (r or {}).get("entries", [])[:limit] if e and e.get("id")]
         except Exception:
@@ -335,42 +427,10 @@ class YouTubeAPI:
         if "&" in link:
             link = link.split("&")[0]
 
-        try:
-            results = VideosSearch(link, limit=1)
-            response = await results.next()
-            if response and response.get("result"):
-                result = response["result"][0]
-                return {
-                    "title": result["title"],
-                    "link": result["link"],
-                    "vidid": result["id"],
-                    "duration_min": result["duration"],
-                    "thumb": result["thumbnails"][0]["url"].split("?")[0],
-                }, result["id"]
-        except Exception:
-            pass
-
-        try:
-            ydl_opts = {**_base_ydl_opts(["android_vr", "web"]), "extract_flat": True}
-            ydl = yt_dlp.YoutubeDL(ydl_opts)
-            search_query = link if ("youtube.com" in link or "youtu.be" in link) else f"ytsearch1:{link}"
-            r = await _async_run(ydl.extract_info, search_query, download=False)
-            entry = (r.get("entries") or [None])[0] if r and "entries" in r else r
-            if entry and entry.get("id"):
-                vidid = entry.get("id")
-                dur_sec = int(entry.get("duration") or 0)
-                m, s = divmod(dur_sec, 60)
-                h, m = divmod(m, 60)
-                return {
-                    "title": entry.get("title"),
-                    "link": f"https://www.youtube.com/watch?v={vidid}",
-                    "vidid": vidid,
-                    "duration_min": f"{h}:{m:02d}:{s:02d}" if h else f"{m}:{s:02d}",
-                    "thumb": f"https://img.youtube.com/vi/{vidid}/hqdefault.jpg",
-                }, vidid
-        except Exception as e:
-            LOGGER.error(f"yt-dlp search fallback failed in track: {e}")
-
+        tracks = await _search_tracks(link, limit=1)
+        if tracks:
+            t = tracks[0]
+            return t, t["vidid"]
         return None, None
 
     async def formats(self, link: str, videoid: Union[bool, str] = None):
@@ -404,22 +464,17 @@ class YouTubeAPI:
         if "&" in link:
             link = link.split("&")[0]
 
-        try:
-            a = VideosSearch(link, limit=10)
-            result = (await a.next()).get("result")
-            return (
-                result[query_type]["title"],
-                result[query_type]["duration"],
-                result[query_type]["thumbnails"][0]["url"].split("?")[0],
-                result[query_type]["id"],
-            )
-        except Exception:
-            fallback_thumb = (
-                f"https://img.youtube.com/vi/{raw_vid_str}/hqdefault.jpg"
-                if raw_vid_str and len(raw_vid_str) > 5
-                else "https://telegra.ph/file/2e3d368e77c449c287430.jpg"
-            )
-            return "Unknown Title", "0:00", fallback_thumb, "None"
+        tracks = await _search_tracks(link, limit=10)
+        if tracks and 0 <= query_type < len(tracks):
+            t = tracks[query_type]
+            return t["title"], t["duration_min"], t["thumb"], t["vidid"]
+
+        fallback_thumb = (
+            f"https://img.youtube.com/vi/{raw_vid_str}/hqdefault.jpg"
+            if raw_vid_str and len(raw_vid_str) > 5
+            else "https://telegra.ph/file/2e3d368e77c449c287430.jpg"
+        )
+        return "Unknown Title", "0:00", fallback_thumb, "None"
 
     async def download(
         self,
@@ -452,54 +507,22 @@ class YouTubeAPI:
     async def autoplay(self, last_vidid: str, title: str, max_duration: int = None):
         try:
             search_query = f"{title} official audio"
+            tracks = await _search_tracks(search_query, limit=15)
             valid_choices = []
-
-            try:
-                search = VideosSearch(search_query, limit=15)
-                result = await search.next()
-                for res in (result or {}).get("result") or []:
-                    vidid = str(res.get("id") or "")
-                    if not vidid or vidid == "None" or vidid == last_vidid:
-                        continue
-                    dur_str = str(res.get("duration", "0:00"))
-                    dur_sec = time_to_seconds(dur_str)
-                    if dur_sec < 30 or (max_duration and dur_sec > max_duration):
-                        continue
-                    valid_choices.append({
-                        "vidid": vidid,
-                        "title": str(res.get("title", "Unknown Title")).title(),
-                        "duration_min": dur_str,
-                        "duration_sec": dur_sec,
-                    })
-            except Exception:
-                pass
-
-            if not valid_choices:
-                ydl_opts = {**_base_ydl_opts(["android_vr", "web"]), "extract_flat": True}
-                r = await _async_run(
-                    yt_dlp.YoutubeDL(ydl_opts).extract_info,
-                    f"ytsearch10:{search_query}",
-                    download=False,
-                )
-                for entry in (r or {}).get("entries") or []:
-                    vidid = entry.get("id")
-                    if not vidid or vidid == last_vidid:
-                        continue
-                    try:
-                        dur_sec = int(float(entry.get("duration") or 0))
-                    except (ValueError, TypeError):
-                        dur_sec = 0
-                    if dur_sec < 30 or (max_duration and dur_sec > max_duration):
-                        continue
-                    m, s = divmod(dur_sec, 60)
-                    h, m = divmod(m, 60)
-                    valid_choices.append({
-                        "vidid": vidid,
-                        "title": str(entry.get("title", "Unknown Title")).title(),
-                        "duration_min": f"{h}:{m:02d}:{s:02d}" if h else f"{m}:{s:02d}",
-                        "duration_sec": dur_sec,
-                    })
-
+            for t in tracks:
+                vidid = str(t.get("vidid") or "")
+                if not vidid or vidid == "None" or vidid == last_vidid:
+                    continue
+                dur_str = str(t.get("duration_min") or "0:00")
+                dur_sec = time_to_seconds(dur_str)
+                if dur_sec < 30 or (max_duration and dur_sec > max_duration):
+                    continue
+                valid_choices.append({
+                    "vidid": vidid,
+                    "title": str(t.get("title", "Unknown Title")).title(),
+                    "duration_min": dur_str,
+                    "duration_sec": dur_sec,
+                })
             return random.choice(valid_choices) if valid_choices else None
         except Exception as e:
             LOGGER.error(f"YouTube Autoplay Function Error: {e}")
