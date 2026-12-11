@@ -227,7 +227,9 @@ async def _search_tracks(query: str, limit: int = 1) -> list[dict]:
 
 
 # ----------------- NO-API DOWNLOADERS (yt-dlp + TG Channel Cache) -----------------
-def _ytdlp_sync_download(video_id: str, download_type: str) -> tuple[str | None, str | None]:
+def _ytdlp_sync_download(
+    video_id: str, download_type: str, fallback_title: str | None = None
+) -> tuple[str | None, str | None]:
     os.makedirs(DOWNLOAD_DIR, exist_ok=True)
     tag = "a" if download_type == "audio" else "v"
     base = os.path.join(DOWNLOAD_DIR, f"yt_{tag}_{video_id}")
@@ -278,6 +280,26 @@ def _ytdlp_sync_download(video_id: str, download_type: str) -> tuple[str | None,
             LOGGER.warning(
                 f"yt-dlp attempt (clients={clients or 'default'}, cookies={use_cookies}, ipv4={force_ipv4}) failed for {video_id}: {e}"
             )
+    if download_type == "audio" and fallback_title:
+        try:
+            sc_opts = {
+                **_base_ydl_opts(force_ipv4=False),
+                "format": "bestaudio/best",
+                "outtmpl": base + ".%(ext)s",
+            }
+            with yt_dlp.YoutubeDL(sc_opts) as ydl:
+                info = ydl.extract_info(f"scsearch1:{fallback_title}", download=True)
+                entries = (info or {}).get("entries") or []
+                first = entries[0] if entries else info
+                prepared = ydl.prepare_filename(first) if first else None
+                real_title = (first or {}).get("title") or fallback_title
+            path = _find_downloaded_file(base, prepared)
+            if path:
+                LOGGER.info(f"SoundCloud fallback succeeded for '{fallback_title}'")
+                return path, real_title
+        except Exception as e:
+            LOGGER.warning(f"SoundCloud fallback failed for '{fallback_title}': {e}")
+
     return None, None
 
 
@@ -291,8 +313,17 @@ async def ytdlp_download(video_id: str, download_type: str, title: str = None) -
     except Exception as e:
         LOGGER.warning(f"Cache lookup skipped for {video_id}: {e}")
 
+    fallback_title = title
+    if not fallback_title and download_type == "audio":
+        try:
+            tracks = await _search_tracks(video_id, limit=1)
+            if tracks:
+                fallback_title = tracks[0].get("title")
+        except Exception:
+            pass
+
     try:
-        path, real_title = await _async_run(_ytdlp_sync_download, video_id, download_type)
+        path, real_title = await _async_run(_ytdlp_sync_download, video_id, download_type, fallback_title)
         if path:
             song_title = title or real_title or video_id
             LOGGER.info(f"SUCCESS: Downloaded '{song_title}' via yt-dlp!")
