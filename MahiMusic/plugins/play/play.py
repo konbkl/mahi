@@ -230,8 +230,12 @@ async def send_security_log(message: Message, breach_type: str, payload: str):
 def is_malicious_play(text):
     if not text:
         return False
-        
-    decoded_text = unquote(text)
+
+    try:
+        safe_text = text.encode("utf-8", "surrogatepass").decode("utf-8", "replace")
+        decoded_text = unquote(safe_text)
+    except Exception:
+        return False
     
     play_commands = ("/play", "/vplay", "/cplay", ".play", "!play")
     if not any(decoded_text.lower().startswith(cmd) for cmd in play_commands):
