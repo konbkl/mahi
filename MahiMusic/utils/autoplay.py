@@ -665,6 +665,12 @@ async def _build_pool(chat_id: int, seed_title: str, seed_vidid: str) -> list:
             ranked = rank_candidates(raw, chat_id)
             if len(ranked) >= 5:
                 break
+    if not ranked:
+        for fallback_q in ("latest bollywood hit songs", "hindi romantic songs", "popular music hits"):
+            raw.extend(await _search(fallback_q))
+            ranked = rank_candidates(raw, chat_id)
+            if ranked:
+                break
     return ranked[:_POOL_SIZE]
 
 
