@@ -1,4 +1,5 @@
 import asyncio
+import glob
 import logging
 import os
 import random
@@ -9,7 +10,11 @@ from typing import Union
 import yt_dlp
 from ftmgram.enums import MessageEntityType
 from ftmgram.types import Message
-from youtubesearchpython.__future__ import Playlist, VideosSearch
+
+try:
+    from py_yt import Playlist, VideosSearch
+except ImportError:
+    from youtubesearchpython.__future__ import Playlist, VideosSearch
 
 # ----------------- CONFIGURATION -----------------
 DOWNLOAD_DIR = "downloads"
@@ -49,33 +54,49 @@ async def _async_run(func, *args, **kwargs):
     return await loop.run_in_executor(None, lambda: func(*args, **kwargs))
 
 
-def _yt_cookie_opts() -> dict:
-    try:
-        from MahiMusic.utils.autoplay import _cookie_file
-        cf = _cookie_file()
-        if cf and Path(cf).is_file():
-            return {"cookiefile": cf}
-    except Exception:
-        pass
-    for candidate in (Path("cookies/cookies.txt"), Path("cookies.txt")):
-        if candidate.is_file():
-            return {"cookiefile": str(candidate)}
-    return {}
+def _find_cookie_file() -> str | None:
+    for folder in (Path("MahiMusic/assets"), Path("cookies")):
+        if folder.is_dir():
+            txts = [p for p in folder.iterdir() if p.is_file() and p.suffix == ".txt"]
+            if txts:
+                return str(random.choice(txts))
+    if Path("cookies.txt").is_file():
+        return "cookies.txt"
+    return None
 
 
-def _base_ydl_opts(player_clients: list[str] | None = None) -> dict:
+def _base_ydl_opts(player_clients: list[str] | None = None, use_cookies: bool = False) -> dict:
     opts = {
         "quiet": True,
         "no_warnings": True,
         "noplaylist": True,
         "geo_bypass": True,
         "nocheckcertificate": True,
+        "source_address": "0.0.0.0",
+        "socket_timeout": 15,
+        "retries": 5,
+        "fragment_retries": 5,
+        "concurrent_fragment_downloads": 4,
         "js_runtimes": {"deno": {}, "node": {}},
-        **_yt_cookie_opts(),
     }
+    if use_cookies:
+        cf = _find_cookie_file()
+        if cf:
+            opts["cookiefile"] = cf
     if player_clients:
         opts["extractor_args"] = {"youtube": {"player_client": player_clients}}
     return opts
+
+
+def _find_downloaded_file(base: str, prepared_path: str | None = None) -> str | None:
+    if prepared_path and os.path.exists(prepared_path) and os.path.getsize(prepared_path) > 30000:
+        return prepared_path
+    for p in glob.glob(f"{base}.*"):
+        if p.endswith((".part", ".ytdl", ".temp")):
+            continue
+        if os.path.isfile(p) and os.path.getsize(p) > 30000:
+            return p
+    return None
 
 
 # ----------------- NO-API DOWNLOADERS (yt-dlp + TG Channel Cache) -----------------
@@ -84,35 +105,51 @@ def _ytdlp_sync_download(video_id: str, download_type: str) -> tuple[str | None,
     tag = "a" if download_type == "audio" else "v"
     base = os.path.join(DOWNLOAD_DIR, f"yt_{tag}_{video_id}")
 
-    for ext in ("mp3", "m4a", "opus", "webm", "mp4", "mkv"):
-        p = f"{base}.{ext}"
-        if os.path.exists(p) and os.path.getsize(p) > 50000:
-            return p, None
+    existing = _find_downloaded_file(base)
+    if existing:
+        return existing, None
 
-    fmt = (
-        "bestaudio[acodec=opus]/bestaudio[ext=m4a]/bestaudio/best"
-        if download_type == "audio"
-        else "best[height<=720][ext=mp4]/best[height<=720]/best[ext=mp4]/best"
-    )
+    if download_type == "audio":
+        fmt = "bestaudio[ext=m4a]/bestaudio[acodec=opus]/bestaudio/best"
+    else:
+        fmt = (
+            "bestvideo[height<=720][ext=mp4]+bestaudio[ext=m4a]/"
+            "best[height<=720][ext=mp4]/best[height<=720]/best"
+        )
     target_url = f"https://www.youtube.com/watch?v={video_id}"
 
-    for clients in (None, ["android", "web"]):
+    has_cookie = bool(_find_cookie_file())
+    strategies: list[tuple[list[str] | None, bool]] = []
+    if has_cookie:
+        strategies.append((["web", "mweb"], True))
+        strategies.append((None, True))
+    strategies.extend([
+        (["android_vr", "tv_embedded"], False),
+        (["android", "ios"], False),
+        (["mweb", "web_safari"], False),
+        (None, False),
+    ])
+
+    for clients, use_cookies in strategies:
         opts = {
-            **_base_ydl_opts(clients),
+            **_base_ydl_opts(clients, use_cookies=use_cookies),
             "format": fmt,
             "outtmpl": base + ".%(ext)s",
-            "retries": 3,
-            "fragment_retries": 3,
         }
+        if download_type == "video":
+            opts["merge_output_format"] = "mp4"
         try:
             with yt_dlp.YoutubeDL(opts) as ydl:
                 info = ydl.extract_info(target_url, download=True)
-                path = ydl.prepare_filename(info)
+                prepared = ydl.prepare_filename(info) if info else None
                 real_title = (info or {}).get("title")
-            if path and os.path.exists(path) and os.path.getsize(path) > 50000:
+            path = _find_downloaded_file(base, prepared)
+            if path:
                 return path, real_title
         except Exception as e:
-            LOGGER.warning(f"yt-dlp attempt ({clients or 'default'}) failed for {video_id}: {e}")
+            LOGGER.warning(
+                f"yt-dlp attempt (clients={clients or 'default'}, cookies={use_cookies}) failed for {video_id}: {e}"
+            )
     return None, None
 
 
@@ -150,6 +187,8 @@ async def download_video(link: str, title: str = None) -> str | None:
     if not video_id or len(video_id) < 3:
         return None
     return await ytdlp_download(video_id, "video", title)
+
+
 class YouTubeAPI:
     def __init__(self):
         self.base = "https://www.youtube.com/watch?v="
@@ -200,7 +239,7 @@ class YouTubeAPI:
             pass
 
         try:
-            ydl_opts = {**_base_ydl_opts(["android", "web"]), "extract_flat": True}
+            ydl_opts = {**_base_ydl_opts(["android_vr", "web"]), "extract_flat": True}
             ydl = yt_dlp.YoutubeDL(ydl_opts)
             search_query = link if ("youtube.com" in link or "youtu.be" in link) else f"ytsearch1:{link}"
             r = await _async_run(ydl.extract_info, search_query, download=False)
@@ -217,7 +256,6 @@ class YouTubeAPI:
         except Exception as e:
             LOGGER.error(f"yt-dlp search fallback failed in details: {e}")
         return None, None, None, None, None
-
     async def title(self, link: str, videoid: Union[bool, str] = None):
         if videoid:
             link = self.base + link
@@ -313,7 +351,7 @@ class YouTubeAPI:
             pass
 
         try:
-            ydl_opts = {**_base_ydl_opts(["android", "web"]), "extract_flat": True}
+            ydl_opts = {**_base_ydl_opts(["android_vr", "web"]), "extract_flat": True}
             ydl = yt_dlp.YoutubeDL(ydl_opts)
             search_query = link if ("youtube.com" in link or "youtu.be" in link) else f"ytsearch1:{link}"
             r = await _async_run(ydl.extract_info, search_query, download=False)
@@ -341,7 +379,7 @@ class YouTubeAPI:
         if "&" in link:
             link = link.split("&")[0]
 
-        ydl = yt_dlp.YoutubeDL(_base_ydl_opts(["android", "web"]))
+        ydl = yt_dlp.YoutubeDL(_base_ydl_opts(["android_vr", "web"]))
         formats_available = []
         try:
             r = await _async_run(ydl.extract_info, link, download=False)
@@ -398,9 +436,10 @@ class YouTubeAPI:
             link = self.base + link
         try:
             file_title = title if isinstance(title, str) else None
+            is_video = bool(video or songvideo)
             downloaded_file = (
                 await download_video(link, title=file_title)
-                if video
+                if is_video
                 else await download_song(link, title=file_title)
             )
             if downloaded_file:
@@ -436,7 +475,7 @@ class YouTubeAPI:
                 pass
 
             if not valid_choices:
-                ydl_opts = {**_base_ydl_opts(["android", "web"]), "extract_flat": True}
+                ydl_opts = {**_base_ydl_opts(["android_vr", "web"]), "extract_flat": True}
                 r = await _async_run(
                     yt_dlp.YoutubeDL(ydl_opts).extract_info,
                     f"ytsearch10:{search_query}",
