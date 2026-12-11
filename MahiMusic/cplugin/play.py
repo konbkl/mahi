@@ -688,7 +688,7 @@ async def play_commnd(client, message: Message, _, chat_id, video, channel, play
                          try:
                              await clone_bot_logs(client, message, bot_mention, clone_logger_id, streamtype="M3u8 or Index Link")
                          except: pass
-                    return await play_logs(message, streamtype="M3u8 or Index Link")
+                    return
                 except Exception as ex:
                     if is_vc_off(ex):
                         try:
@@ -781,7 +781,7 @@ async def play_commnd(client, message: Message, _, chat_id, video, channel, play
             try:
                 await clone_bot_logs(client, message, bot_mention, clone_logger_id, streamtype=streamtype)
             except: pass
-        return await play_logs(message, streamtype=streamtype)
+        return
     else:
         if plist_type:
             ran_hash = uuid.uuid4().hex[:10].upper()
@@ -800,7 +800,7 @@ async def play_commnd(client, message: Message, _, chat_id, video, channel, play
                 try:
                     await clone_bot_logs(client, message, bot_mention, clone_logger_id, streamtype=f"Playlist : {plist_type}")
                 except: pass
-            return await play_logs(message, streamtype=f"Playlist : {plist_type}")
+            return
         else:
             if slider:
                 buttons = slider_markup(_, track_id, message.from_user.id, query, 0, "c" if channel else "g", "f" if fplay else "d")
@@ -817,7 +817,7 @@ async def play_commnd(client, message: Message, _, chat_id, video, channel, play
                     try:
                         await clone_bot_logs(client, message, bot_mention, clone_logger_id, streamtype=f"Searched on Youtube")
                     except: pass
-                return await play_logs(message, streamtype=f"Searched on Youtube")
+                return
             else:
                 buttons = track_markup(_, track_id, message.from_user.id, "c" if channel else "g", "f" if fplay else "d")
                 
@@ -833,7 +833,7 @@ async def play_commnd(client, message: Message, _, chat_id, video, channel, play
                     try:
                         await clone_bot_logs(client, message, bot_mention, clone_logger_id, streamtype=f"URL Searched Inline")
                     except: pass
-                return await play_logs(message, streamtype=f"URL Searched Inline")
+                return
 
 @Client.on_callback_query(filters.regex("MusicStream") & ~BANNED_USERS)
 @languageCB
@@ -1216,7 +1216,7 @@ async def stream(client, _, mystic, user_id, result, chat_id, user_name, origina
         try:
             file_path, direct = await YouTube.download(vidid, mystic, videoid=True, video=status)
         except:
-            return await mystic.edit_text("<tg-emoji emoji-id=\"6271611232457855630\">❌</tg-emoji> ᴇʀʀᴏʀ ᴅᴏᴡɴʟᴏᴀᴅɪɴɢ ᴠɪᴅᴇᴏ.")
+            return await mystic.edit_text("<tg-emoji emoji-id=\"6271611232457855630\">❌</tg-emoji> ᴇʀʀᴏʀ ᴅᴏᴡɴɴʟᴏᴀᴅɪɴɢ ᴠɪᴅᴇᴏ.")
         
         if not file_path or str(file_path) == "None":
             return await mystic.edit_text("<tg-emoji emoji-id=\"6271611232457855630\">❌</tg-emoji> **Error:** Download failed (yt-dlp could not extract media).")
