@@ -22,6 +22,7 @@ from pyrogram.errors import (
     InputUserDeactivated,
     UserIsBlocked,
     SessionRevoked,
+    AuthKeyDuplicated,
     UserAlreadyParticipant
 )
 import requests
@@ -142,6 +143,16 @@ async def _start_clone_runtime(
                     bot_number,
                     getattr(exception, "value", "unknown"),
                 )
+            except (SessionRevoked, AuthKeyUnregistered, AuthKeyDuplicated) as exc:
+                logging.warning(
+                    "Clearing dead assistant session for clone %s (%s); clone will remain available.",
+                    bot_number,
+                    type(exc).__name__,
+                )
+                try:
+                    await clonebotdb.update_one({"token": bot_token}, {"$set": {"session": ""}})
+                except Exception:
+                    pass
             except Exception:
                 logging.exception(
                     "Assistant startup failed for clone %s; "
@@ -187,8 +198,8 @@ async def _start_clone_runtime(
                 bot_number,
             )
         return False
-    except (AccessTokenExpired, AccessTokenInvalid):
-        logging.error("Removing clone %s because its bot token is invalid.", bot_number)
+    except (AccessTokenExpired, AccessTokenInvalid, SessionRevoked, AuthKeyUnregistered, AuthKeyDuplicated) as exc:
+        logging.warning("Removing clone %s (%s).", bot_number, type(exc).__name__)
         await clonebotdb.delete_one({"token": bot_token})
         return False
     except asyncio.TimeoutError:
@@ -316,8 +327,6 @@ async def clone_verify_cb(client, cq):
     from strings import get_string
     _ = get_string(await get_lang(cq.message.chat.id))
     await _clone_flow(client, _CloneCtx(cq, token), _)
-
-
 async def _clone_flow(client, message, _):
     count = await clonebotdb.count_documents({})
     if count >= CLONE_LIMIT:
@@ -646,7 +655,6 @@ async def my_cloned_bots(client, message, _):
 
         total_clones = len(cloned_bots)
         text = f"**ʏᴏᴜʀ ᴄʟᴏɴᴇᴅ ʙᴏᴛs : {total_clones}**\n\n"
-
         for bot in cloned_bots:
             text += f"**ʙᴏᴛ ɴᴀᴍᴇ:** {bot['name']}\n"
             text += f"**ʙᴏᴛ ᴜsᴇʀɴᴀᴍᴇ:** @{bot['username']}\n\n"
