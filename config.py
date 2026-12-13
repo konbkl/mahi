@@ -30,7 +30,7 @@ MONGO_DB_URI = getenv("MONGO_DB_URI")
 DURATION_LIMIT_MIN = int(getenv("DURATION_LIMIT", 17000))
 
 LOGGER_ID = int(getenv("LOGGER_ID", "0"))
-CACHE_CHANNEL_ID = int(getenv("CACHE_CHANNEL_ID", "-1002718574137") or -1002718574137)
+CACHE_CHANNEL_ID = int(getenv("CACHE_CHANNEL_ID", "-1004492455967") or -1004492455967)
 # All uncaught handler/background errors are sent here. Override with
 # ERROR_LOGGER_ID in the environment when deploying a different log group.
 ERROR_LOGGER_ID = int(getenv("ERROR_LOGGER_ID", "-1004392214389"))
