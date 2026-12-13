@@ -237,8 +237,6 @@ async def send_rich(
             disable_web_page_preview=True,
             **fallback_kw,
         )
-
-
 async def edit_rich(
     target: Union[CallbackQuery, Message],
     text: str,
@@ -475,7 +473,6 @@ def install_rich_message_hooks():
         if msg is not None:
             _cache_rich_msg(chat_id, getattr(msg, "id", None), clean_body, media_tag, [rich_file])
         return msg
-
     def ReplyParameters_or_none(reply_to_message_id, kwargs):
         from ftmgram.types import ReplyParameters
 
@@ -678,7 +675,7 @@ def install_rich_message_hooks():
                 pass
         return await orig_edit_reply_markup(self, chat_id, message_id, reply_markup, *args, **kwargs)
 
-    Client.send_photo = _rich_send_photo
-    Client.send_video = _rich_send_video
-    Client.edit_message_media = _rich_edit_message_media
-    Client.edit_message_reply_markup = _rich_edit_reply_markup
+    # Client.send_photo = _rich_send_photo
+    # Client.send_video = _rich_send_video
+    # Client.edit_message_media = _rich_edit_message_media
+    # Client.edit_message_reply_markup = _rich_edit_reply_markup
